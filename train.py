@@ -20,6 +20,7 @@ import os
 import numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.env_util import make_vec_env
+from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv
 from stable_baselines3.common.callbacks import (
     CheckpointCallback,
     EvalCallback,
@@ -86,7 +87,13 @@ def train(args):
     os.makedirs(LOGS_DIR,   exist_ok=True)
 
     n_envs = args.n_envs
-    vec_env = make_vec_env(make_env(), n_envs=n_envs)
+    # Run the N envs in parallel across CPU cores. DummyVecEnv (the default)
+    # steps them sequentially in one GIL-bound process; advancing a Galaga
+    # frame is CPU-bound Python, so SubprocVecEnv (one process per env) is a
+    # large throughput win on a multi-core machine. Fall back to DummyVecEnv
+    # for a single env, where subprocesses would only add overhead.
+    vec_env_cls = SubprocVecEnv if n_envs > 1 else DummyVecEnv
+    vec_env = make_vec_env(make_env(), n_envs=n_envs, vec_env_cls=vec_env_cls)
 
     # Separate eval env (single, unvectorised)
     eval_env = Monitor(GalagaEnv(render_mode=None))

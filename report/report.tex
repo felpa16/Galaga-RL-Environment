@@ -1,0 +1,277 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{xcolor}
+
+\begin{document}
+
+\title{Aprendizaje por Refuerzo en \textit{Galaga}:\\
+Entrenamiento de un agente PPO en un entorno arcade}
+
+\author{\IEEEauthorblockN{Dan Shlamovitz}
+\IEEEauthorblockA{Universidad de San Andr\'es\\
+Trabajo Pr\'actico --- Aprendizaje por Refuerzo\\
+\texttt{dshlamovitz@udesa.edu.ar}}}
+
+\maketitle
+
+\begin{abstract}
+Se presenta el entrenamiento de un agente de aprendizaje por refuerzo profundo
+que aprende a jugar una recreaci\'on del videojuego arcade \textit{Galaga}. El
+agente se entrena con \textit{Proximal Policy Optimization} (PPO) sobre una
+observaci\'on vectorial de 123 variables que describe el estado del juego, y un
+espacio de acciones discreto de seis movimientos. Se describe el entorno, el
+marco te\'orico de PPO, la metodolog\'ia de entrenamiento (paralelizaci\'on por
+m\'ultiples entornos sobre CPU en Google Cloud) y un barrido de hiperpar\'ametros
+con ocho configuraciones entrenadas en paralelo. El mejor agente alcanza el
+\textit{stage}~18. Se observa que \emph{eliminar} el bono de entrop\'ia ($c_2=0$)
+produjo el mejor desempe\~no, contradiciendo la intuici\'on habitual de favorecer
+la exploraci\'on, y que la pol\'itica determinista resulta sensiblemente m\'as
+inestable que la estoc\'astica.
+\end{abstract}
+
+\begin{IEEEkeywords}
+aprendizaje por refuerzo, PPO, actor-cr\'itico, Galaga, Stable-Baselines3
+\end{IEEEkeywords}
+
+\section{Introducci\'on}
+El aprendizaje por refuerzo (RL) permite entrenar agentes que aprenden a actuar
+en un entorno maximizando una recompensa acumulada. Los videojuegos arcade son un
+banco de pruebas cl\'asico por su dificultad creciente y su din\'amica reactiva.
+En este trabajo se entrena un agente para jugar \textit{Galaga}, un
+\textit{shoot'em up} en el que una nave debe destruir formaciones de enemigos que
+descienden en picada mientras esquiva sus disparos.
+
+A diferencia de los enfoques basados en p\'ixeles, aqu\'i se utiliza una
+observaci\'on de \emph{estado} de baja dimensi\'on (123 variables) extra\'ida
+directamente del motor del juego, lo que permite usar una pol\'itica de tipo
+perceptr\'on multicapa (MLP) y entrenar sobre CPU. El algoritmo elegido es PPO
+por su estabilidad y simplicidad de implementaci\'on.
+
+\section{Marco te\'orico: PPO}
+PPO~\cite{schulman2017ppo} es un algoritmo \textit{on-policy} de tipo
+actor-cr\'itico. El \emph{actor} $\pi_\theta(a\mid s)$ parametriza una
+distribuci\'on sobre acciones y el \emph{cr\'itico} $V_\phi(s)$ estima el valor
+del estado. La idea central es mejorar la pol\'itica mediante ascenso por
+gradiente, pero limitando el tama\~no de cada actualizaci\'on para evitar
+colapsos de desempe\~no.
+
+Se define la raz\'on de probabilidades entre la pol\'itica nueva y la anterior:
+\begin{equation}
+r_t(\theta) = \frac{\pi_\theta(a_t\mid s_t)}{\pi_{\theta_{\text{old}}}(a_t\mid s_t)}.
+\end{equation}
+El objetivo \emph{recortado} (\textit{clipped surrogate}) es
+\begin{equation}
+L^{\text{CLIP}}(\theta) = \mathbb{E}_t\!\left[\min\!\big(r_t(\theta)\hat{A}_t,\,
+\text{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\,\hat{A}_t\big)\right],
+\end{equation}
+donde $\epsilon$ es el rango de recorte (\textit{clip range}) y $\hat{A}_t$ es la
+ventaja estimada. El recorte impide que $r_t$ se aleje demasiado de 1, acotando el
+incentivo a cambios bruscos de la pol\'itica.
+
+La ventaja se estima con \textit{Generalized Advantage Estimation}
+(GAE)~\cite{schulman2016gae}:
+\begin{equation}
+\hat{A}_t = \sum_{l=0}^{\infty}(\gamma\lambda)^l\,\delta_{t+l},\qquad
+\delta_t = r_t + \gamma V_\phi(s_{t+1}) - V_\phi(s_t),
+\end{equation}
+con $\gamma$ el factor de descuento y $\lambda$ el par\'ametro de
+\textit{bias-variance} de GAE. La p\'erdida total combina el objetivo de la
+pol\'itica, el error del cr\'itico y un bono de entrop\'ia $S$ que fomenta la
+exploraci\'on:
+\begin{equation}
+L(\theta,\phi) = -L^{\text{CLIP}} + c_1\,\underbrace{\mathbb{E}_t\big[(V_\phi(s_t)-\hat{R}_t)^2\big]}_{\text{p\'erdida de valor}} - c_2\,\mathbb{E}_t\big[S[\pi_\theta](s_t)\big].
+\end{equation}
+Los coeficientes $c_1$ y $c_2$ ponderan la p\'erdida de valor y la entrop\'ia,
+respectivamente.
+
+\section{El entorno \textit{GalagaEnv}}
+El entorno implementa la interfaz est\'andar de \textit{Gymnasium}. En cada paso
+recibe una acci\'on, avanza el juego \texttt{skip\_frames}$=4$ cuadros y devuelve
+la observaci\'on, la recompensa y las banderas de fin de episodio.
+
+\subsection{Espacio de observaci\'on}
+La observaci\'on es un vector de $123$ valores \texttt{float32} con el estado
+\emph{exacto} del juego (no p\'ixeles), descripto en la Tabla~\ref{tab:obs}.
+
+\begin{table}[!t]
+\caption{Composici\'on del vector de observaci\'on (123 valores)}
+\label{tab:obs}
+\centering
+\begin{tabular}{lcl}
+\toprule
+\textbf{Bloque} & \textbf{Dim.} & \textbf{Contenido} \\
+\midrule
+Jugador        & 3  & $x$ normalizado, vidas, \textit{cooldown} de disparo \\
+Formaci\'on    & 50 & m\'ascara $5\times10$ con el tipo de enemigo \\
+\textit{Offsets} & 2 & desplazamiento $(x,y)$ de la formaci\'on \\
+Enemigos en picada & 36 & 6 enemigos $\times$ $(x,y,v_x,v_y,\text{tipo},\text{escolta})$ \\
+Disparos enemigos & 32 & 8 balas $\times$ $(x,y,v_x,v_y)$ \\
+\midrule
+\textbf{Total} & \textbf{123} & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Espacio de acciones y recompensa}
+El espacio de acciones es discreto con seis opciones:
+\textsc{noop}, \textsc{left}, \textsc{right}, \textsc{fire}, \textsc{left+fire} y
+\textsc{right+fire}. La recompensa es moldeada: cada punto de \textit{score} suma
+$1/1600$, limpiar un \textit{stage} otorga $+10$ (con un bono de $+15$ por
+\textit{stage} perfecto), morir penaliza $-5$ y el \textit{game over} $-20$.
+
+\subsection{Detalle de implementaci\'on relevante}
+El entorno corre \textit{headless} (controlador SDL \texttt{dummy}) para entrenar
+sin ventana gr\'afica. Un punto cr\'itico hallado durante el trabajo: el entorno
+nunca trunca los episodios (s\'olo terminan por \textit{game over}). Combinado con
+la evaluaci\'on \emph{determinista} de \texttt{EvalCallback}, un agente competente
+generaba episodios que no terminaban nunca, colgando el entrenamiento. Se
+solucion\'o envolviendo el entorno en \texttt{TimeLimit} con un tope de
+$10{,}000$ pasos.
+
+\section{Metodolog\'ia}
+Se utiliz\'o la implementaci\'on de PPO de Stable-Baselines3~\cite{sb3} con una
+pol\'itica \texttt{MlpPolicy}. Los hiperpar\'ametros de referencia se resumen en
+la Tabla~\ref{tab:hp}. Para acelerar la recolecci\'on de experiencia se
+ejecutaron varios entornos en paralelo con \texttt{SubprocVecEnv} (un proceso por
+n\'ucleo). El entrenamiento se realiz\'o en una m\'aquina virtual de Google Cloud
+(\texttt{c2-standard-8}, 8 vCPU, \emph{sin} GPU), usando la versi\'on de PyTorch
+para CPU.
+
+\begin{table}[!t]
+\caption{Hiperpar\'ametros de referencia (\textit{baseline})}
+\label{tab:hp}
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Par\'ametro} & \textbf{Valor} \\
+\midrule
+Arquitectura (MLP) & $[256, 256]$ \\
+Pasos por \textit{rollout} ($n_{\text{steps}}$) & 2048 \\
+Tama\~no de \textit{minibatch} & 512 \\
+\'Epocas por \textit{rollout} & 10 \\
+Descuento $\gamma$ & 0.995 \\
+GAE $\lambda$ & 0.95 \\
+\textit{Clip range} $\epsilon$ & 0.2 \\
+Coef.\ de entrop\'ia $c_2$ & 0.01 \\
+Coef.\ de valor $c_1$ & 0.5 \\
+\textit{Learning rate} & $3\times10^{-4}$ \\
+Entornos paralelos & 8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Resultados}
+
+\subsection{Evoluci\'on del entrenamiento}
+La Fig.~\ref{fig:evo} resume la evoluci\'on de una corrida de 10M de pasos a
+partir de los registros reales del entrenamiento: el \textit{log} por episodio,
+la curva \texttt{rollout/ep\_rew\_mean} de TensorBoard y la curva de evaluaci\'on
+determinista de \texttt{EvalCallback} (\texttt{logs/evaluations.npz}). La
+recompensa media por episodio (media m\'ovil) se estabiliza cerca de $\sim\!80$,
+mientras que la recompensa de evaluaci\'on determinista parte de $\sim\!-30$ y
+trepa hasta un m\'aximo de $\sim\!170$, estabiliz\'andose en torno a $120$. La
+curva de evaluaci\'on se ubica por encima de la de \textit{rollout} de
+entrenamiento, ya que esta \'ultima incorpora el ruido de exploraci\'on de la
+pol\'itica estoc\'astica. El \textit{stage} m\'aximo alcanzado es $18$ (con una
+media de $\sim\!8$ en la etapa final) y el \textit{score} medio se estabiliza en
+torno a $\sim\!34$k (m\'aximo $\sim\!77$k). La amplia varianza entre episodios
+refleja la naturaleza estoc\'astica del juego.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{figs/training_evolution.png}
+\caption{Evoluci\'on del entrenamiento (a partir de los logs reales del modelo).
+Recompensa por episodio con media m\'ovil; recompensa de entrenamiento
+(\texttt{rollout/ep\_rew\_mean}, TensorBoard) y de evaluaci\'on determinista vs.\
+pasos; \textit{stage} alcanzado y \textit{score} del juego.}
+\label{fig:evo}
+\end{figure*}
+
+\subsection{Visualizaci\'on de la pol\'itica (gr\'aficos de estado)}
+A partir de \textit{rollouts} reales se analiz\'o qu\'e \emph{hace} la pol\'itica
+en funci\'on del estado (Fig.~\ref{fig:policy}). El agente dispara casi
+permanentemente ($\sim\!85\%$ de los pasos combinan disparo con movimiento). El
+mapa de esquive (panel derecho) muestra la acci\'on dominante seg\'un la posici\'on
+relativa de la amenaza m\'as cercana: ante amenazas altas el agente dispara
+mientras se desplaza, y cerca del jugador aparecen los esquives finos.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{figs/policy_map.png}
+\caption{Mapa de pol\'itica. Distribuci\'on de acciones, acci\'on seg\'un la
+posici\'on del jugador y mapa de esquive (acci\'on dominante seg\'un la geometr\'ia
+de la amenaza m\'as cercana).}
+\label{fig:policy}
+\end{figure*}
+
+\subsection{Barrido de hiperpar\'ametros}
+Se entrenaron ocho configuraciones en paralelo (una por n\'ucleo,
+\texttt{taskset}), 5M de pasos cada una desde cero, variando un hiperpar\'ametro
+respecto del \textit{baseline}. La Fig.~\ref{fig:sweep} compara \textit{score},
+\textit{stage} y recompensa de evaluaci\'on. El claro ganador es \texttt{h5\_ent0}
+(coeficiente de entrop\'ia $c_2=0$), con \textit{stage}~16 y la mejor evaluaci\'on
+($72.2$). En cambio, \emph{aumentar} la entrop\'ia ($c_2=0.03$) y un \textit{clip}
+grande ($\epsilon=0.3$) fueron las peores configuraciones. Este resultado sugiere
+que, para esta observaci\'on de estado de baja dimensi\'on, forzar exploraci\'on
+adicional perjudica el aprendizaje.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{figs/sweep_comparison.png}
+\caption{Comparaci\'on del barrido de hiperpar\'ametros (8 configuraciones, 5M
+pasos). El ganador \texttt{h5\_ent0} (sin bono de entrop\'ia) se resalta en rojo.}
+\label{fig:sweep}
+\end{figure*}
+
+\subsection{Inspecci\'on cualitativa}
+La Fig.~\ref{fig:grid} muestra los ocho agentes jugando simult\'aneamente, una
+herramienta \'util para comparar comportamientos de forma cualitativa. Se observ\'o
+adem\'as que la pol\'itica \emph{determinista} (argmax) es notablemente m\'as
+inestable que la estoc\'astica: el mismo modelo que alcanza \textit{stages} altos
+muestreando acciones puede estancarse al actuar de forma determinista.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.92\textwidth]{figs/grid.png}
+\caption{Los ocho agentes del barrido jugando en paralelo (una pantalla por
+configuraci\'on), \'util para inspecci\'on cualitativa.}
+\label{fig:grid}
+\end{figure*}
+
+\section{Conclusiones}
+Se entren\'o exitosamente un agente PPO capaz de jugar \textit{Galaga} a partir de
+una observaci\'on de estado, alcanzando el \textit{stage}~18. Los hallazgos
+principales son: (i) en este problema, \emph{quitar} el bono de entrop\'ia mejor\'o
+el desempe\~no, contra la intuici\'on habitual; (ii) la pol\'itica determinista es
+m\'as inestable que la estoc\'astica; y (iii) un bug sutil --- la evaluaci\'on
+determinista sobre un entorno sin truncamiento --- pod\'ia colgar el entrenamiento,
+resuelto con \texttt{TimeLimit}. Como trabajo futuro se propone explorar
+\textit{schedules} de \textit{learning rate} y entrop\'ia, y comparar con
+observaciones basadas en p\'ixeles.
+
+\begin{thebibliography}{1}
+\bibitem{schulman2017ppo}
+J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford, and O.~Klimov,
+``Proximal Policy Optimization Algorithms,'' \textit{arXiv:1707.06347}, 2017.
+
+\bibitem{schulman2016gae}
+J.~Schulman, P.~Moritz, S.~Levine, M.~Jordan, and P.~Abbeel,
+``High-Dimensional Continuous Control Using Generalized Advantage Estimation,''
+\textit{ICLR}, 2016.
+
+\bibitem{sb3}
+A.~Raffin \textit{et al.}, ``Stable-Baselines3: Reliable Reinforcement Learning
+Implementations,'' \textit{Journal of Machine Learning Research}, vol.~22, 2021.
+
+\bibitem{gymnasium}
+M.~Towers \textit{et al.}, ``Gymnasium,'' Farama Foundation, 2023.
+\end{thebibliography}
+
+\end{document}

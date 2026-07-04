@@ -27,6 +27,7 @@ from stable_baselines3.common.callbacks import (
     BaseCallback,
 )
 from stable_baselines3.common.monitor import Monitor
+from gymnasium.wrappers import TimeLimit
 
 from galaga_env import GalagaEnv
 
@@ -36,6 +37,13 @@ from galaga_env import GalagaEnv
 MODELS_DIR = "models"
 LOGS_DIR   = "logs"
 BEST_MODEL = os.path.join(MODELS_DIR, "best_model")
+
+# Hard cap on episode length. GalagaEnv only ever sets terminated=True (on game
+# over) and never truncated — so a policy that never dies produces an infinite
+# episode. That is exactly what happens during EvalCallback's *deterministic*
+# rollout once the agent is decent: evaluate_policy() loops forever and training
+# appears to hang. TimeLimit bounds every episode (train + eval) so it can't.
+MAX_EPISODE_STEPS = 10_000
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +70,11 @@ class EpisodeStatsCallback(BaseCallback):
                     f"len={ep['l']:>5}  "
                     f"stage={stage}  score={score}"
                 )
+                # Game-specific curves for TensorBoard (alongside SB3's own
+                # rollout/ep_rew_mean). record_mean averages across the episodes
+                # that finish between two log dumps.
+                self.logger.record_mean("rollout/ep_stage_mean", float(info.get("stage", 0)))
+                self.logger.record_mean("rollout/ep_score_mean", float(info.get("score", 0)))
         return True
 
 
@@ -73,6 +86,7 @@ def make_env(rank: int = 0):
     """Return a callable that creates a monitored GalagaEnv."""
     def _init():
         env = GalagaEnv(render_mode=None)   # headless
+        env = TimeLimit(env, max_episode_steps=MAX_EPISODE_STEPS)
         env = Monitor(env)
         return env
     return _init
@@ -83,7 +97,11 @@ def make_env(rank: int = 0):
 # ---------------------------------------------------------------------------
 
 def train(args):
-    os.makedirs(MODELS_DIR, exist_ok=True)
+    # Per-run output dirs so several configs can train side by side on one box
+    # without clobbering each other's checkpoints or TensorBoard curves.
+    run_name   = args.run_name or "PPO"
+    models_dir = os.path.join(MODELS_DIR, args.run_name) if args.run_name else MODELS_DIR
+    os.makedirs(models_dir, exist_ok=True)
     os.makedirs(LOGS_DIR,   exist_ok=True)
 
     n_envs = args.n_envs
@@ -95,8 +113,12 @@ def train(args):
     vec_env_cls = SubprocVecEnv if n_envs > 1 else DummyVecEnv
     vec_env = make_vec_env(make_env(), n_envs=n_envs, vec_env_cls=vec_env_cls)
 
-    # Separate eval env (single, unvectorised)
-    eval_env = Monitor(GalagaEnv(render_mode=None))
+    # Separate eval env (single, unvectorised). TimeLimit is essential here:
+    # EvalCallback evaluates deterministically, and without a step cap a
+    # non-dying episode would loop forever and hang training.
+    eval_env = Monitor(
+        TimeLimit(GalagaEnv(render_mode=None), max_episode_steps=MAX_EPISODE_STEPS)
+    )
 
     if args.resume and os.path.exists(args.resume + ".zip"):
         print(f"Resuming from {args.resume}.zip")
@@ -105,19 +127,19 @@ def train(args):
         model = PPO(
             policy="MlpPolicy",
             env=vec_env,
-            # --- architecture ---
-            policy_kwargs=dict(net_arch=[256, 256]),
-            # --- PPO hypers ---
-            n_steps=2048,           # steps per env per rollout
-            batch_size=512,
-            n_epochs=10,
-            gamma=0.995,            # long horizon — stage clears take ~30 s
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.01,          # encourage exploration early on
+            # --- architecture (CLI-tunable) ---
+            policy_kwargs=dict(net_arch=[int(x) for x in args.net_arch.split(",")]),
+            # --- PPO hypers (CLI-tunable) ---
+            n_steps=args.n_steps,           # steps per env per rollout
+            batch_size=args.batch_size,
+            n_epochs=args.n_epochs,
+            gamma=args.gamma,               # long horizon — stage clears take ~30 s
+            gae_lambda=args.gae_lambda,
+            clip_range=args.clip_range,
+            ent_coef=args.ent_coef,         # encourage exploration early on
             vf_coef=0.5,
             max_grad_norm=0.5,
-            learning_rate=3e-4,
+            learning_rate=args.lr,
             # --- misc ---
             verbose=0,
             tensorboard_log=LOGS_DIR,
@@ -125,13 +147,13 @@ def train(args):
 
     checkpoint_cb = CheckpointCallback(
         save_freq=max(args.save_freq // n_envs, 1),
-        save_path=MODELS_DIR,
+        save_path=models_dir,
         name_prefix="galaga_ppo",
     )
 
     eval_cb = EvalCallback(
         eval_env,
-        best_model_save_path=MODELS_DIR,
+        best_model_save_path=models_dir,
         log_path=LOGS_DIR,
         eval_freq=max(args.eval_freq // n_envs, 1),
         n_eval_episodes=5,
@@ -141,15 +163,16 @@ def train(args):
 
     stats_cb = EpisodeStatsCallback()
 
-    print(f"Training for {args.total_steps:,} steps across {n_envs} envs …")
+    print(f"[{run_name}] Training for {args.total_steps:,} steps across {n_envs} envs …")
     model.learn(
         total_timesteps=args.total_steps,
         callback=[checkpoint_cb, eval_cb, stats_cb],
         reset_num_timesteps=not bool(args.resume),
+        tb_log_name=run_name,
         progress_bar=True,
     )
 
-    final_path = os.path.join(MODELS_DIR, "galaga_ppo_final")
+    final_path = os.path.join(models_dir, "galaga_ppo_final")
     model.save(final_path)
     print(f"Saved final model to {final_path}.zip")
     vec_env.close()
@@ -211,6 +234,20 @@ def parse_args():
                    help="Run evaluation every N global steps (default: 100k)")
     p.add_argument("--eval-eps",     type=int, default=10,
                    help="Episodes per evaluation run (default: 10)")
+    # --- run identity (separate models dir + TensorBoard curve per run) ---
+    p.add_argument("--run-name",     default=None,
+                   help="Name for this run: models -> models/<name>/, TB curve -> logs/<name>_*")
+    # --- PPO hyperparameters (for sweeps) ---
+    p.add_argument("--lr",           type=float, default=3e-4,   help="learning rate")
+    p.add_argument("--ent-coef",     type=float, default=0.01,   help="entropy coefficient")
+    p.add_argument("--n-steps",      type=int,   default=2048,   help="rollout steps per env")
+    p.add_argument("--batch-size",   type=int,   default=512,    help="minibatch size")
+    p.add_argument("--n-epochs",     type=int,   default=10,     help="optimisation epochs per rollout")
+    p.add_argument("--gamma",        type=float, default=0.995,  help="discount factor")
+    p.add_argument("--gae-lambda",   type=float, default=0.95,   help="GAE lambda")
+    p.add_argument("--clip-range",   type=float, default=0.2,    help="PPO clip range")
+    p.add_argument("--net-arch",     default="256,256",
+                   help="comma-separated hidden layer sizes (default: 256,256)")
     return p.parse_args()
 
 
